@@ -1,8 +1,8 @@
 import html, json, os, re, urllib.error, urllib.request
 
 API = "https://gymkhana.iitb.ac.in/instiapp/api/placement-blog?from=0&num=20"
-SESSION = os.environ["INSTI_SESSION"]
-TOPIC = os.environ["NTFY_TOPIC"]
+SESSION = os.environ["INSTI_SESSION"].strip().strip('"\'').strip()
+TOPIC = os.environ["NTFY_TOPIC"].strip().strip('"\'').strip()
 STATE = "seen.json"
 
 

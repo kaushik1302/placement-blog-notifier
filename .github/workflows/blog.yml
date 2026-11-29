@@ -20,5 +20,6 @@ jobs:
         run: |
           git config user.name "blog-bot"
           git config user.email "blog-bot@users.noreply.github.com"
+          [ -f seen.json ] || exit 0
           git add seen.json
           git diff --cached --quiet || (git commit -m "seen" && git push)

@@ -1,6 +1,7 @@
 // Cloudflare Worker: checks the IITB placement blog every minute and
 // sends an ntfy push for each new post.
 // Needs: secrets INSTI_SESSION, NTFY_TOPIC; KV binding SEEN; cron "* * * * *".
+// Optional: variable WATCH = comma-separated terms (companies, roll no.) for urgent alerts.
 
 const API = "https://gymkhana.iitb.ac.in/instiapp/api/placement-blog?from=0&num=20";
 
@@ -19,8 +20,18 @@ function plain(text, n = 200) {
 const unescape = (s) => plain(s, 250);
 const key = (p) => String(p.id ?? p.guid ?? p.link);
 
-async function notify(env, title, message, click) {
-  const body = { topic: clean(env.NTFY_TOPIC), title: title.slice(0, 250), message: message.slice(0, 1000), priority: 4 };
+function watchHits(env, p) {
+  const terms = (env.WATCH || "").split(",").map((t) => t.trim()).filter(Boolean);
+  const text = plain(`${p.title} ${p.content}`, 1e6).toLowerCase();
+  return terms.filter((t) => {
+    const esc = t.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp(`(^|[^a-z0-9])${esc}([^a-z0-9]|$)`).test(text);
+  });
+}
+
+async function notify(env, title, message, click, urgent = false) {
+  const body = { topic: clean(env.NTFY_TOPIC), title: title.slice(0, 250), message: message.slice(0, 1000), priority: urgent ? 5 : 4 };
+  if (urgent) body.tags = ["rotating_light"];
   if (click) body.click = click;
   const r = await fetch("https://ntfy.sh/", {
     method: "POST",
@@ -62,8 +73,10 @@ async function check(env) {
 
   if (s.seeded) {
     for (const p of [...fresh].reverse()) { // oldest first
-      await notify(env, unescape(p.title) || "New placement blog post",
-        plain(p.content) || "(open to read)", p.link);
+      const hits = watchHits(env, p);
+      const title = unescape(p.title) || "New placement blog post";
+      await notify(env, hits.length ? `MATCH (${hits.join(", ")}): ${title}` : title,
+        plain(p.content) || "(open to read)", p.link, hits.length > 0);
     }
   }
   s.seeded = true;

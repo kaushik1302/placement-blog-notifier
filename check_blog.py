@@ -4,6 +4,8 @@ API = "https://gymkhana.iitb.ac.in/instiapp/api/placement-blog?from=0&num=20"
 SESSION = os.environ["INSTI_SESSION"].strip().strip('"\'').strip()
 TOPIC = os.environ["NTFY_TOPIC"].strip().strip('"\'').strip()
 STATE = "seen.json"
+print(f"diag: session len={len(SESSION)} alnum={SESSION.isalnum()} | "
+      f"topic len={len(TOPIC)} valid={bool(re.fullmatch(r'[A-Za-z0-9_-]{1,64}', TOPIC))}")
 
 
 def load_state():
@@ -26,7 +28,11 @@ def notify(title, message, click=None, priority=4):
     req = urllib.request.Request(
         "https://ntfy.sh/", data=json.dumps(body).encode(),
         headers={"Content-Type": "application/json"}, method="POST")
-    urllib.request.urlopen(req, timeout=20).read()
+    try:
+        urllib.request.urlopen(req, timeout=20).read()
+    except urllib.error.HTTPError as e:
+        print("ntfy error:", e.code, e.read()[:300])
+        raise
 
 
 def fetch_posts():
@@ -56,6 +62,7 @@ def main():
     try:
         posts = fetch_posts()
     except urllib.error.HTTPError as e:
+        print("blog error:", e.code, e.read()[:300])
         if e.code in (401, 403) and not s["auth_alerted"]:
             notify("Placement notifier: login expired",
                    "Get a fresh session_id from insti.app and update the INSTI_SESSION secret.")

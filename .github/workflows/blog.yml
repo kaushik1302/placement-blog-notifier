@@ -1,6 +1,6 @@
 name: placement-blog
 on:
-  schedule: [{cron: "*/10 * * * *"}]
+  # schedule disabled: the Cloudflare Worker (worker.js) now checks every minute
   workflow_dispatch:
 permissions:
   contents: write

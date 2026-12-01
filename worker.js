@@ -1,12 +1,15 @@
 // Cloudflare Worker: checks the IITB placement blog every minute and
-// sends an ntfy push for each new post.
-// Needs: secrets INSTI_SESSION, NTFY_TOPIC, NTFY_TOKEN; D1 binding DB; cron "* * * * *".
-// Optional: text variable WATCH = comma-separated terms (companies, roll no.) for urgent alerts.
+// sends a Telegram message for each new post.
+// Needs: secrets INSTI_SESSION, TELEGRAM_TOKEN; D1 binding DB; cron "* * * * *".
+// Chat ID is found automatically (send your bot any message once).
+// Optional: text variable WATCH = comma-separated terms (companies, roll no.) -> 🚨 MATCH alerts.
+// Optional: NTFY_TOPIC (+ NTFY_TOKEN) -> MATCH alerts also go to ntfy at max priority (best effort).
 
 const API = "https://gymkhana.iitb.ac.in/instiapp/api/placement-blog?from=0&num=10";
 const FAIL_ALERT_AFTER = 10; // consecutive failed runs (~10 min) before a "notifier failing" alert
 
 const clean = (s) => (s || "").trim().replace(/^["']|["']$/g, "").trim();
+const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
 function plain(text, n = 200) {
   const t = (text || "")
@@ -24,19 +27,9 @@ function watchHits(env, p) {
   const terms = (env.WATCH || "").split(",").map((t) => t.trim()).filter(Boolean);
   const text = plain(`${p.title} ${p.content}`, 1e6).toLowerCase();
   return terms.filter((t) => {
-    const esc = t.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    return new RegExp(`(^|[^a-z0-9])${esc}([^a-z0-9]|$)`).test(text);
+    const e = t.toLowerCase().replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return new RegExp(`(^|[^a-z0-9])${e}([^a-z0-9]|$)`).test(text);
   });
-}
-
-async function notify(env, title, message, click, urgent = false) {
-  const body = { topic: clean(env.NTFY_TOPIC), title: title.slice(0, 250), message: message.slice(0, 1000), priority: urgent ? 5 : 4 };
-  if (urgent) body.tags = ["rotating_light"];
-  if (click) body.click = click;
-  const headers = { "Content-Type": "application/json" };
-  if (env.NTFY_TOKEN) headers.Authorization = `Bearer ${clean(env.NTFY_TOKEN)}`;
-  const r = await fetch("https://ntfy.sh/", { method: "POST", headers, body: JSON.stringify(body) });
-  if (!r.ok) throw new Error(`ntfy ${r.status}: ${(await r.text()).slice(0, 200)}`);
 }
 
 async function setup(db) {
@@ -45,6 +38,42 @@ async function setup(db) {
 }
 const getMeta = async (db, k) => (await db.prepare("SELECT v FROM meta WHERE k = ?").bind(k).first())?.v ?? null;
 const setMeta = (db, k, v) => db.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)").bind(k, String(v)).run();
+
+const tg = (env, method) => `https://api.telegram.org/bot${clean(env.TELEGRAM_TOKEN)}/${method}`;
+
+async function chatId(env) {
+  let id = await getMeta(env.DB, "chat_id");
+  if (id) return id;
+  const r = await fetch(tg(env, "getUpdates"));
+  const j = await r.json();
+  if (!j.ok) throw new Error(`telegram getUpdates: ${j.description}`);
+  const msgs = j.result.map((u) => u.message || u.my_chat_member).filter((m) => m?.chat?.type === "private");
+  if (!msgs.length) throw new Error("telegram: no chat yet - send your bot any message");
+  id = String(msgs[msgs.length - 1].chat.id);
+  await setMeta(env.DB, "chat_id", id);
+  return id;
+}
+
+async function send(env, title, body, link, urgent = false) {
+  let text = `${urgent ? "🚨 " : ""}<b>${esc(title)}</b>`;
+  if (body) text += `\n\n${esc(body)}`;
+  if (link) text += `\n\n<a href="${esc(link)}">Open post</a>`;
+  const r = await fetch(tg(env, "sendMessage"), {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ chat_id: await chatId(env), text, parse_mode: "HTML", disable_web_page_preview: true }),
+  });
+  const j = await r.json();
+  if (!j.ok) throw new Error(`telegram ${r.status}: ${j.description}`);
+
+  if (urgent && env.NTFY_TOPIC) { // optional loud backup for matches; never blocks
+    const headers = { "Content-Type": "application/json" };
+    if (env.NTFY_TOKEN) headers.Authorization = `Bearer ${clean(env.NTFY_TOKEN)}`;
+    await fetch("https://ntfy.sh/", { method: "POST", headers, body: JSON.stringify({
+      topic: clean(env.NTFY_TOPIC), title: title.slice(0, 250), message: (body || "").slice(0, 1000),
+      priority: 5, tags: ["rotating_light"], ...(link ? { click: link } : {}) }) }).catch(() => {});
+  }
+}
 
 async function fetchPosts(env) {
   const r = await fetch(API, {
@@ -68,7 +97,7 @@ async function check(env) {
     await setMeta(db, "fails", fails);
     const auth = e.status === 401 || e.status === 403;
     if ((auth && fails === 1) || fails === FAIL_ALERT_AFTER) {
-      await notify(env, auth ? "Placement notifier: login expired" : "Placement notifier: failing",
+      await send(env, auth ? "Placement notifier: login expired" : "Placement notifier: failing",
         auth ? "Get a fresh session_id from insti.app and update INSTI_SESSION in Cloudflare."
              : `Blog checks failing for ${fails} min: ${e.message}`).catch(() => {});
     }
@@ -88,8 +117,8 @@ async function check(env) {
     const hits = watchHits(env, p);
     const title = plain(p.title, 250) || "New placement blog post";
     try {
-      await notify(env, hits.length ? `MATCH (${hits.join(", ")}): ${title}` : title,
-        plain(p.content) || "(open to read)", p.link, hits.length > 0);
+      await send(env, hits.length ? `MATCH (${hits.join(", ")}): ${title}` : title,
+        plain(p.content), p.link, hits.length > 0);
       sent++;
     } catch (e) {
       // Un-claim so the next run retries this post instead of silently dropping it.
@@ -105,9 +134,15 @@ export default {
     try { console.log(await check(env)); }
     catch (e) { console.error(e.message); throw e; }
   },
-  // Visiting the Worker URL runs one check and shows the result (handy for testing).
+  // Visiting the Worker URL runs one check. Add ?test=1 to send a test message.
   async fetch(req, env) {
-    try { return new Response(await check(env)); }
-    catch (e) { return new Response(`error: ${e.message}`, { status: 500 }); }
+    try {
+      if (new URL(req.url).searchParams.has("test")) {
+        await setup(env.DB);
+        await send(env, "Placement notifier connected", "You'll get new placement blog posts here.", null);
+        return new Response("test message sent");
+      }
+      return new Response(await check(env));
+    } catch (e) { return new Response(`error: ${e.message}`, { status: 500 }); }
   },
 };

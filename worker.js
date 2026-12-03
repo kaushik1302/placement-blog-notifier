@@ -3,9 +3,10 @@
 // Needs: secrets INSTI_SESSION, TELEGRAM_TOKEN; D1 binding DB; cron "* * * * *".
 // Chat ID is found automatically (send your bot any message once).
 // Optional: text variable WATCH = comma-separated terms (companies, roll no.) -> 🚨 MATCH alerts.
+// Placement stats: counts unique roll numbers in "Day X(.Y) ... Selections" posts -> pinned live message.
 // Optional: NTFY_TOPIC (+ NTFY_TOKEN) -> MATCH alerts also go to ntfy at max priority (best effort).
 
-const API = "https://gymkhana.iitb.ac.in/instiapp/api/placement-blog?from=0&num=10";
+const API = (from = 0, num = 30) => `https://gymkhana.iitb.ac.in/instiapp/api/placement-blog?from=${from}&num=${num}`;
 const FAIL_ALERT_AFTER = 10; // consecutive failed runs (~10 min) before a "notifier failing" alert
 
 const clean = (s) => (s || "").trim().replace(/^["']|["']$/g, "").trim();
@@ -14,7 +15,7 @@ const esc = (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replac
 function plain(text, n = 200) {
   const t = (text || "")
     .replace(/<[^>]+>/g, " ")
-    .replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").replace(/&lt;/g, "<")
+    .replace(/&zwnj;/g, "").replace(/&nbsp;/g, " ").replace(/&amp;/g, "&").replace(/&lt;/g, "<")
     .replace(/&gt;/g, ">").replace(/&quot;/g, '"').replace(/&#0?39;/g, "'")
     .replace(/&#(\d+);/g, (_, d) => String.fromCharCode(+d))
     .replace(/\s+/g, " ").trim();
@@ -35,6 +36,7 @@ function watchHits(env, p) {
 async function setup(db) {
   await db.exec("CREATE TABLE IF NOT EXISTS seen (id TEXT PRIMARY KEY, at INTEGER)");
   await db.exec("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)");
+  await db.exec("CREATE TABLE IF NOT EXISTS placed (h TEXT PRIMARY KEY, slot TEXT, post TEXT, at INTEGER)");
 }
 const getMeta = async (db, k) => (await db.prepare("SELECT v FROM meta WHERE k = ?").bind(k).first())?.v ?? null;
 const setMeta = (db, k, v) => db.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)").bind(k, String(v)).run();
@@ -75,14 +77,90 @@ async function send(env, title, body, link, urgent = false) {
   }
 }
 
-async function fetchPosts(env) {
-  const r = await fetch(API, {
+async function fetchPosts(env, from = 0, num = 30) {
+  const r = await fetch(API(from, num), {
     headers: { Cookie: `sessionid=${clean(env.INSTI_SESSION)}`, "User-Agent": "Mozilla/5.0", Accept: "application/json" },
   });
   if (!r.ok) throw Object.assign(new Error(`blog ${r.status}`), { status: r.status });
   let posts = await r.json();
   if (!Array.isArray(posts)) posts = posts.results || posts.data || [];
   return posts;
+}
+
+// ---------- placement stats ----------
+const ROLL = /\b\d{2}[A-Z]\d{4}\b/gi;
+const isSelection = (p) => /selection/i.test(p.title || "");
+const slotOf = (p) => ((p.title || "").match(/Day\s*(\d+(?:\.\d+)?)/i) || [])[1] || "other";
+
+async function rollHash(db, roll) { // keyed hash: roll numbers themselves are never stored
+  let salt = await getMeta(db, "salt");
+  if (!salt) { salt = crypto.randomUUID(); await setMeta(db, "salt", salt); }
+  const data = new TextEncoder().encode(`${salt}:${roll}`);
+  const buf = await crypto.subtle.digest("SHA-256", data);
+  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+// Adds every roll number from selection posts (oldest first). Returns {postKey: newlyCounted}.
+async function tally(db, posts) {
+  const added = {};
+  for (const p of [...posts].reverse().filter(isSelection)) {
+    const rolls = [...new Set(((p.content || "").match(ROLL) || []).map((r) => r.toUpperCase()))];
+    if (!rolls.length) continue;
+    const slot = slotOf(p), now = Date.now();
+    const stmts = [];
+    for (const r of rolls) stmts.push(db.prepare("INSERT OR IGNORE INTO placed (h, slot, post, at) VALUES (?, ?, ?, ?)")
+      .bind(await rollHash(db, r), slot, key(p), now));
+    const res = await db.batch(stmts);
+    added[key(p)] = res.reduce((n, x) => n + (x.meta.changes || 0), 0);
+  }
+  return added;
+}
+
+async function statsText(db) {
+  const rows = (await db.prepare("SELECT slot, COUNT(*) AS n FROM placed GROUP BY slot").all()).results;
+  const total = rows.reduce((n, r) => n + r.n, 0);
+  const days = {};
+  for (const r of rows) {
+    const d = r.slot === "other" ? "Other" : `Day ${r.slot.split(".")[0]}`;
+    (days[d] ||= { n: 0, slots: [] }).n += r.n;
+    if (r.slot.includes(".")) days[d].slots.push(`${r.slot}: ${r.n}`);
+  }
+  const order = Object.keys(days).sort((a, b) => (parseFloat(a.slice(4)) || 99) - (parseFloat(b.slice(4)) || 99));
+  const time = new Date().toLocaleString("en-IN", { timeZone: "Asia/Kolkata", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
+  const lines = order.map((d) => `${d}: <b>${days[d].n}</b>${days[d].slots.length ? ` (${days[d].slots.sort().join(" · ")})` : ""}`);
+  return { total, text: `📊 <b>Students placed: ${total}</b>\n\n${lines.join("\n")}\n\n<i>Unique roll numbers from "Selections" posts · updated ${time}</i>` };
+}
+
+async function tgCall(env, method, body) {
+  const r = await fetch(tg(env, method), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  return r.json();
+}
+
+// Keeps one pinned message in the chat up to date with the counts.
+async function updateStats(env) {
+  const db = env.DB, chat_id = await chatId(env);
+  const { total, text } = await statsText(db);
+  const msgId = await getMeta(db, "stats_msg");
+  if (msgId) {
+    const j = await tgCall(env, "editMessageText", { chat_id, message_id: Number(msgId), text, parse_mode: "HTML" });
+    if (j.ok || /not modified/i.test(j.description || "")) return total;
+  }
+  const j = await tgCall(env, "sendMessage", { chat_id, text, parse_mode: "HTML", disable_notification: true });
+  if (!j.ok) throw new Error(`telegram stats: ${j.description}`);
+  await setMeta(db, "stats_msg", j.result.message_id);
+  await tgCall(env, "pinChatMessage", { chat_id, message_id: j.result.message_id, disable_notification: true });
+  return total;
+}
+
+// First run: count the whole season so far (up to 400 posts back), without alerts.
+async function backfill(env) {
+  const all = [];
+  for (let from = 0; from < 400; from += 100) {
+    const page = await fetchPosts(env, from, 100);
+    all.push(...page);
+    if (page.length < 100) break;
+  }
+  await tally(env.DB, all);
 }
 
 async function check(env) {
@@ -105,6 +183,13 @@ async function check(env) {
   }
   await setMeta(db, "fails", 0);
 
+  // Placement stats (also re-reads edited selection posts every run, so added rows are counted).
+  if (!(await db.prepare("SELECT COUNT(*) AS n FROM placed").first()).n) await backfill(env);
+  const added = await tally(db, posts);
+  const newlyPlaced = Object.values(added).reduce((a, b) => a + b, 0);
+  let total = null;
+  if (newlyPlaced || !(await getMeta(db, "stats_msg"))) total = await updateStats(env).catch((e) => { console.error(e.message); return null; });
+
   const seeded = (await db.prepare("SELECT COUNT(*) AS n FROM seen").first()).n > 0;
   let sent = 0;
 
@@ -116,9 +201,11 @@ async function check(env) {
 
     const hits = watchHits(env, p);
     const title = plain(p.title, 250) || "New placement blog post";
+    let body = plain(p.content);
+    if (added[k]) body = `+${added[k]} placed${total != null ? ` · total ${total}` : ""}\n\n${body}`;
     try {
       await send(env, hits.length ? `MATCH (${hits.join(", ")}): ${title}` : title,
-        plain(p.content), p.link, hits.length > 0);
+        body, p.link, hits.length > 0);
       sent++;
     } catch (e) {
       // Un-claim so the next run retries this post instead of silently dropping it.
@@ -137,7 +224,12 @@ export default {
   // Visiting the Worker URL runs one check. Add ?test=1 to send a test message.
   async fetch(req, env) {
     try {
-      if (new URL(req.url).searchParams.has("test")) {
+      const q = new URL(req.url).searchParams;
+      if (q.has("stats")) {
+        await setup(env.DB);
+        return new Response(`placed: ${await updateStats(env)} (pinned message updated)`);
+      }
+      if (q.has("test")) {
         await setup(env.DB);
         await send(env, "Placement notifier connected", "You'll get new placement blog posts here.", null);
         return new Response("test message sent");

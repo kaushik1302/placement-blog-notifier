@@ -4,6 +4,7 @@
 // Chat ID is found automatically (send your bot any message once).
 // Optional: text variable WATCH = comma-separated terms (companies, roll no.) -> 🚨 MATCH alerts.
 // Placement stats: counts unique roll numbers in "Day X(.Y) ... Selections" posts -> pinned live message.
+// Bot: reply to "status" via webhook (visit /?webhook=1 once to enable).
 // Optional: NTFY_TOPIC (+ NTFY_TOKEN) -> MATCH alerts also go to ntfy at max priority (best effort).
 
 const API = (from = 0, num = 30) => `https://gymkhana.iitb.ac.in/instiapp/api/placement-blog?from=${from}&num=${num}`;
@@ -102,6 +103,7 @@ const isSelection = (p) => /selection/i.test(p.title || "");
 const slotOf = (p) => ((p.title || "").match(/Day\s*(\d+(?:\.\d+)?)/i) || [])[1] || "other";
 
 let SALT = null;
+const WARN = {}; // postKey -> warning text for this run
 async function rollHash(db, roll) { // keyed hash: roll numbers themselves are never stored
   if (!SALT) {
     SALT = await getMeta(db, "salt");
@@ -132,6 +134,9 @@ async function tally(db, posts) {
   for (const p of sel) { const h = await sha(p.content || ""); if (known[key(p)] !== h) changed.push([p, h]); }
   for (const [p] of changed) {
     const rolls = [...new Set(((p.content || "").match(ROLL) || []).map((r) => r.toUpperCase()))];
+    // Sanity check: data rows in the post's table vs roll numbers actually read.
+    const rows = ((p.content || "").match(/<tr[^>]*>[\s\S]*?<\/tr>/gi) || []).filter((r) => /<td/i.test(r)).length;
+    if (rows > rolls.length || !rolls.length) WARN[key(p)] = `⚠️ Read ${rolls.length} roll number(s) but the post has ${rows || "no"} table row(s) — check this post manually; the count may be low.`;
     if (!rolls.length) continue;
     const slot = slotOf(p), k = key(p), now = Date.now();
     let n = 0;
@@ -201,6 +206,7 @@ async function backfill(env) {
 async function check(env) {
   const db = env.DB;
   await setup(db);
+  for (const k in WARN) delete WARN[k];
 
   let posts;
   try {
@@ -248,6 +254,7 @@ async function check(env) {
     const title = plain(p.title, 250) || "New placement blog post";
     let body = plain(p.content);
     if (added[k]) body = `+${added[k]} placed${total != null ? ` · total ${total}` : ""}\n\n${body}`;
+    if (WARN[k]) body = `${WARN[k]}\n\n${body}`;
     try {
       await send(env, hits.length ? `MATCH (${hits.join(", ")}): ${title}` : title,
         body, p.link, hits.length > 0);
@@ -261,6 +268,39 @@ async function check(env) {
   return `${posts.length} fetched, ${sent} alerted`;
 }
 
+// ---------- bot commands (Telegram webhook) ----------
+const STATUS_RE = /^\/?(status|stats|count|placed|placements|update|kitne)\b/i;
+
+async function onTelegram(req, env) {
+  const db = env.DB;
+  await setup(db);
+  const secret = await getMeta(db, "webhook_secret");
+  if (!secret || req.headers.get("X-Telegram-Bot-Api-Secret-Token") !== secret) return new Response("forbidden", { status: 403 });
+  const u = await req.json().catch(() => ({}));
+  const m = u.message;
+  if (!m?.text || String(m.chat?.id) !== String(await getMeta(db, "chat_id"))) return new Response("ok"); // only your chat
+  const chat_id = m.chat.id;
+  if (STATUS_RE.test(m.text.trim())) {
+    const { text } = await statsText(db);
+    await tgCall(env, "sendMessage", { chat_id, text, parse_mode: "HTML" });
+  } else {
+    await tgCall(env, "sendMessage", { chat_id, text: "Send <b>status</b> for the current placement count.", parse_mode: "HTML" });
+  }
+  return new Response("ok");
+}
+
+// One-time: point the bot's webhook at this Worker (visit /?webhook=1).
+async function setWebhook(req, env) {
+  const db = env.DB;
+  await setup(db);
+  await chatId(env); // make sure chat_id is saved before getUpdates stops working
+  let secret = await getMeta(db, "webhook_secret");
+  if (!secret) { secret = crypto.randomUUID().replace(/-/g, ""); await setMeta(db, "webhook_secret", secret); }
+  const url = `${new URL(req.url).origin}/tg`;
+  const j = await tgCall(env, "setWebhook", { url, secret_token: secret, allowed_updates: ["message"], drop_pending_updates: true });
+  return new Response(j.ok ? `webhook set: ${url}` : `webhook error: ${j.description}`, { status: j.ok ? 200 : 500 });
+}
+
 export default {
   async scheduled(event, env, ctx) {
     try { console.log(await check(env)); }
@@ -269,7 +309,9 @@ export default {
   // Visiting the Worker URL runs one check. Add ?test=1 to send a test message.
   async fetch(req, env) {
     try {
-      const q = new URL(req.url).searchParams;
+      const url = new URL(req.url), q = url.searchParams;
+      if (req.method === "POST" && url.pathname === "/tg") return await onTelegram(req, env);
+      if (q.has("webhook")) return await setWebhook(req, env);
       if (q.has("stats")) {
         await setup(env.DB);
         return new Response(`placed: ${await updateStats(env)} (pinned message updated)`);

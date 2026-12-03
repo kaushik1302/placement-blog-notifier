@@ -37,7 +37,12 @@ function watchHits(env, p) {
 let READY = false, META = null;
 async function setup(db) {
   if (!READY) {
-    await db.exec("CREATE TABLE IF NOT EXISTS seen (id TEXT PRIMARY KEY, at INTEGER); CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT); CREATE TABLE IF NOT EXISTS placed (h TEXT PRIMARY KEY, slot TEXT, post TEXT, at INTEGER); CREATE TABLE IF NOT EXISTS posthash (post TEXT PRIMARY KEY, h TEXT)");
+    await db.exec([
+      "CREATE TABLE IF NOT EXISTS seen (id TEXT PRIMARY KEY, at INTEGER);",
+      "CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);",
+      "CREATE TABLE IF NOT EXISTS placed (h TEXT PRIMARY KEY, slot TEXT, post TEXT, at INTEGER);",
+      "CREATE TABLE IF NOT EXISTS posthash (post TEXT PRIMARY KEY, h TEXT);",
+    ].join("\n"));
     READY = true;
   }
   META = Object.fromEntries((await db.prepare("SELECT k, v FROM meta").all()).results.map((r) => [r.k, r.v]));

@@ -5,6 +5,7 @@
 // Optional: text variable WATCH = comma-separated terms (companies, roll no.) -> 🚨 MATCH alerts.
 // Placement stats: counts unique roll numbers in "Day X(.Y) ... Selections" posts -> pinned live message.
 // Bot: reply to "status" via webhook (visit /?webhook=1 once to enable).
+// Optional: DEPTS text variable to name department codes (see DEFAULT_DEPTS).
 // Optional: NTFY_TOPIC (+ NTFY_TOKEN) -> MATCH alerts also go to ntfy at max priority (best effort).
 
 const API = (from = 0, num = 30) => `https://gymkhana.iitb.ac.in/instiapp/api/placement-blog?from=${from}&num=${num}`;
@@ -41,12 +42,17 @@ async function setup(db) {
     await db.exec([
       "CREATE TABLE IF NOT EXISTS seen (id TEXT PRIMARY KEY, at INTEGER);",
       "CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);",
-      "CREATE TABLE IF NOT EXISTS placed (h TEXT PRIMARY KEY, slot TEXT, post TEXT, at INTEGER);",
+      "CREATE TABLE IF NOT EXISTS placed (h TEXT PRIMARY KEY, slot TEXT, post TEXT, at INTEGER, code TEXT);",
       "CREATE TABLE IF NOT EXISTS posthash (post TEXT PRIMARY KEY, h TEXT);",
     ].join("\n"));
     READY = true;
   }
   META = Object.fromEntries((await db.prepare("SELECT k, v FROM meta").all()).results.map((r) => [r.k, r.v]));
+  if (META.schema !== "2") { // v2 adds department code: rebuild counts once from the blog
+    await db.exec("DROP TABLE IF EXISTS placed;\nCREATE TABLE placed (h TEXT PRIMARY KEY, slot TEXT, post TEXT, at INTEGER, code TEXT);\nDELETE FROM posthash;");
+    await setMeta(db, "schema", "2");
+    if (META.backfilled) { delete META.backfilled; await db.prepare("DELETE FROM meta WHERE k = 'backfilled'").run(); }
+  }
 }
 const getMeta = async (db, k) => META?.[k] ?? null;
 const setMeta = (db, k, v) => { (META ||= {})[k] = String(v); return db.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)").bind(k, String(v)).run(); };
@@ -98,6 +104,18 @@ async function fetchPosts(env, from = 0, num = 30) {
 }
 
 // ---------- placement stats ----------
+// Department codes: roll YY + program letter + 2-digit dept code + serial (e.g. 23B0912 -> "B09").
+// Verified defaults; extend/override with the DEPTS text variable, e.g. "B21,B22=Mechanical; M11=Electrical".
+const DEFAULT_DEPTS = "B03=Chemical; B09,B10=CSE; B24,B25=MEMS; B27=Chemistry (BS); B30=Economics (BS); B42=Energy Science; M13=Energy Science; M15=IEOR";
+const PROGRAM = { B: "UG", M: "M.Tech", N: "M.Sc", D: "PhD" };
+function deptMap(env) {
+  const map = {};
+  for (const part of `${DEFAULT_DEPTS};${env.DEPTS || ""}`.split(";")) {
+    const [codes, name] = part.split("=").map((x) => (x || "").trim());
+    if (codes && name) for (const c of codes.split(",")) map[c.trim().toUpperCase()] = name;
+  }
+  return map;
+}
 const ROLL = /\b\d{2}[A-Z]\d{4}\b/gi;
 const isSelection = (p) => /selection/i.test(p.title || "");
 const slotOf = (p) => ((p.title || "").match(/Day\s*(\d+(?:\.\d+)?)/i) || [])[1] || "other";
@@ -113,7 +131,7 @@ async function rollHash(db, roll) { // keyed hash: roll numbers themselves are n
 }
 
 // Adds every roll number from selection posts (oldest first). Returns {postKey: newlyCounted}.
-// Multi-row inserts (25 rows = 100 params per query) keep D1 query counts low.
+// Multi-row inserts (20 rows = 100 params per query) keep D1 query counts low.
 async function sha(s) {
   const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s));
   return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("").slice(0, 16);
@@ -140,10 +158,10 @@ async function tally(db, posts) {
     if (!rolls.length) continue;
     const slot = slotOf(p), k = key(p), now = Date.now();
     let n = 0;
-    for (let i = 0; i < rolls.length; i += 25) {
-      const chunk = rolls.slice(i, i + 25), args = [];
-      for (const r of chunk) args.push(await rollHash(db, r), slot, k, now);
-      const sql = "INSERT OR IGNORE INTO placed (h, slot, post, at) VALUES " + chunk.map(() => "(?, ?, ?, ?)").join(", ");
+    for (let i = 0; i < rolls.length; i += 20) {
+      const chunk = rolls.slice(i, i + 20), args = [];
+      for (const r of chunk) args.push(await rollHash(db, r), slot, k, now, r.slice(2, 5)); // code = program letter + dept digits, e.g. "B09"
+      const sql = "INSERT OR IGNORE INTO placed (h, slot, post, at, code) VALUES " + chunk.map(() => "(?, ?, ?, ?, ?)").join(", ");
       n += (await db.prepare(sql).bind(...args).run()).meta.changes || 0;
     }
     added[k] = n;
@@ -156,7 +174,8 @@ async function tally(db, posts) {
   return added;
 }
 
-async function statsText(db) {
+async function statsText(env) {
+  const db = env.DB;
   const rows = (await db.prepare("SELECT slot, COUNT(*) AS n FROM placed GROUP BY slot").all()).results;
   const total = rows.reduce((n, r) => n + r.n, 0);
   const days = {};
@@ -168,7 +187,20 @@ async function statsText(db) {
   const order = Object.keys(days).sort((a, b) => (parseFloat(a.slice(4)) || 99) - (parseFloat(b.slice(4)) || 99));
   const time = new Date().toLocaleString("en-IN", { timeZone: "Asia/Kolkata", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
   const lines = order.map((d) => `${d}: <b>${days[d].n}</b>${days[d].slots.length ? ` (${days[d].slots.sort().join(" · ")})` : ""}`);
-  return { total, text: `📊 <b>Students placed: ${total}</b>\n\n${lines.join("\n")}\n\n<i>Unique roll numbers from "Selections" posts · updated ${time}</i>` };
+  // Department-wise: group by program, then department name (unmapped codes shown as-is).
+  const map = deptMap(env);
+  const codeRows = (await db.prepare("SELECT code, COUNT(*) AS n FROM placed GROUP BY code").all()).results;
+  const prog = {};
+  for (const r of codeRows) {
+    const c = (r.code || "").toUpperCase(), p = PROGRAM[c[0]] || "Other";
+    const name = map[c] || (c ? `${c} (unmapped)` : "Unknown");
+    ((prog[p] ||= {})[name] = (prog[p][name] || 0) + r.n);
+  }
+  const deptLines = Object.keys(prog).sort().map((p) => {
+    const items = Object.entries(prog[p]).sort((a, b) => b[1] - a[1]).map(([d, n]) => `${d} ${n}`);
+    return `<b>${p}</b> (${Object.values(prog[p]).reduce((a, b) => a + b, 0)}): ${items.join(" · ")}`;
+  });
+  return { total, text: `📊 <b>Students placed: ${total}</b>\n\n${lines.join("\n")}\n\n🏛 <b>By department</b>\n${deptLines.join("\n")}\n\n<i>Unique roll numbers from "Selections" posts · updated ${time}</i>` };
 }
 
 async function tgCall(env, method, body) {
@@ -179,7 +211,7 @@ async function tgCall(env, method, body) {
 // Keeps one pinned message in the chat up to date with the counts.
 async function updateStats(env) {
   const db = env.DB, chat_id = await chatId(env);
-  const { total, text } = await statsText(db);
+  const { total, text } = await statsText(env);
   const msgId = await getMeta(db, "stats_msg");
   if (msgId) {
     const j = await tgCall(env, "editMessageText", { chat_id, message_id: Number(msgId), text, parse_mode: "HTML" });
@@ -225,11 +257,12 @@ async function check(env) {
   if (await getMeta(db, "fails") !== "0") await setMeta(db, "fails", 0);
 
   // Placement stats (edited selection posts are re-counted, so added rows are picked up).
-  if (!(await getMeta(db, "backfilled"))) { await backfill(env); await setMeta(db, "backfilled", 1); }
+  let rebuilt = false;
+  if (!(await getMeta(db, "backfilled"))) { await backfill(env); await setMeta(db, "backfilled", 1); rebuilt = true; }
   const added = await tally(db, posts);
   const newlyPlaced = Object.values(added).reduce((a, b) => a + b, 0);
   let total = null;
-  if (newlyPlaced || !(await getMeta(db, "stats_msg"))) total = await updateStats(env).catch((e) => { console.error(e.message); return null; });
+  if (newlyPlaced || rebuilt || !(await getMeta(db, "stats_msg"))) total = await updateStats(env).catch((e) => { console.error(e.message); return null; });
 
   const seeded = (await db.prepare("SELECT 1 FROM seen LIMIT 1").first()) != null;
   const ids = posts.map(key);
@@ -281,7 +314,7 @@ async function onTelegram(req, env) {
   if (!m?.text || String(m.chat?.id) !== String(await getMeta(db, "chat_id"))) return new Response("ok"); // only your chat
   const chat_id = m.chat.id;
   if (STATUS_RE.test(m.text.trim())) {
-    const { text } = await statsText(db);
+    const { text } = await statsText(env);
     await tgCall(env, "sendMessage", { chat_id, text, parse_mode: "HTML" });
   } else {
     await tgCall(env, "sendMessage", { chat_id, text: "Send <b>status</b> for the current placement count.", parse_mode: "HTML" });

@@ -33,13 +33,17 @@ function watchHits(env, p) {
   });
 }
 
+// D1 free plan: max 50 queries per invocation, so queries are kept few and batched.
+let READY = false, META = null;
 async function setup(db) {
-  await db.exec("CREATE TABLE IF NOT EXISTS seen (id TEXT PRIMARY KEY, at INTEGER)");
-  await db.exec("CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT)");
-  await db.exec("CREATE TABLE IF NOT EXISTS placed (h TEXT PRIMARY KEY, slot TEXT, post TEXT, at INTEGER)");
+  if (!READY) {
+    await db.exec("CREATE TABLE IF NOT EXISTS seen (id TEXT PRIMARY KEY, at INTEGER); CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT); CREATE TABLE IF NOT EXISTS placed (h TEXT PRIMARY KEY, slot TEXT, post TEXT, at INTEGER); CREATE TABLE IF NOT EXISTS posthash (post TEXT PRIMARY KEY, h TEXT)");
+    READY = true;
+  }
+  META = Object.fromEntries((await db.prepare("SELECT k, v FROM meta").all()).results.map((r) => [r.k, r.v]));
 }
-const getMeta = async (db, k) => (await db.prepare("SELECT v FROM meta WHERE k = ?").bind(k).first())?.v ?? null;
-const setMeta = (db, k, v) => db.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)").bind(k, String(v)).run();
+const getMeta = async (db, k) => META?.[k] ?? null;
+const setMeta = (db, k, v) => { (META ||= {})[k] = String(v); return db.prepare("INSERT OR REPLACE INTO meta (k, v) VALUES (?, ?)").bind(k, String(v)).run(); };
 
 const tg = (env, method) => `https://api.telegram.org/bot${clean(env.TELEGRAM_TOKEN)}/${method}`;
 
@@ -92,26 +96,52 @@ const ROLL = /\b\d{2}[A-Z]\d{4}\b/gi;
 const isSelection = (p) => /selection/i.test(p.title || "");
 const slotOf = (p) => ((p.title || "").match(/Day\s*(\d+(?:\.\d+)?)/i) || [])[1] || "other";
 
+let SALT = null;
 async function rollHash(db, roll) { // keyed hash: roll numbers themselves are never stored
-  let salt = await getMeta(db, "salt");
-  if (!salt) { salt = crypto.randomUUID(); await setMeta(db, "salt", salt); }
-  const data = new TextEncoder().encode(`${salt}:${roll}`);
-  const buf = await crypto.subtle.digest("SHA-256", data);
-  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  if (!SALT) {
+    SALT = await getMeta(db, "salt");
+    if (!SALT) { SALT = crypto.randomUUID(); await setMeta(db, "salt", SALT); }
+  }
+  return sha(`${SALT}:${roll}`);
 }
 
 // Adds every roll number from selection posts (oldest first). Returns {postKey: newlyCounted}.
+// Multi-row inserts (25 rows = 100 params per query) keep D1 query counts low.
+async function sha(s) {
+  const buf = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(s));
+  return [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("").slice(0, 16);
+}
+
 async function tally(db, posts) {
   const added = {};
-  for (const p of [...posts].reverse().filter(isSelection)) {
+  const sel = [...posts].reverse().filter(isSelection);
+  if (!sel.length) return added;
+  // Only (re)count posts that are new or were edited since last time.
+  const known = {};
+  for (let i = 0; i < sel.length; i += 90) {
+    const ids = sel.slice(i, i + 90).map(key);
+    const rows = (await db.prepare(`SELECT post, h FROM posthash WHERE post IN (${ids.map(() => "?").join(",")})`).bind(...ids).all()).results;
+    for (const r of rows) known[r.post] = r.h;
+  }
+  const changed = [];
+  for (const p of sel) { const h = await sha(p.content || ""); if (known[key(p)] !== h) changed.push([p, h]); }
+  for (const [p] of changed) {
     const rolls = [...new Set(((p.content || "").match(ROLL) || []).map((r) => r.toUpperCase()))];
     if (!rolls.length) continue;
-    const slot = slotOf(p), now = Date.now();
-    const stmts = [];
-    for (const r of rolls) stmts.push(db.prepare("INSERT OR IGNORE INTO placed (h, slot, post, at) VALUES (?, ?, ?, ?)")
-      .bind(await rollHash(db, r), slot, key(p), now));
-    const res = await db.batch(stmts);
-    added[key(p)] = res.reduce((n, x) => n + (x.meta.changes || 0), 0);
+    const slot = slotOf(p), k = key(p), now = Date.now();
+    let n = 0;
+    for (let i = 0; i < rolls.length; i += 25) {
+      const chunk = rolls.slice(i, i + 25), args = [];
+      for (const r of chunk) args.push(await rollHash(db, r), slot, k, now);
+      const sql = "INSERT OR IGNORE INTO placed (h, slot, post, at) VALUES " + chunk.map(() => "(?, ?, ?, ?)").join(", ");
+      n += (await db.prepare(sql).bind(...args).run()).meta.changes || 0;
+    }
+    added[k] = n;
+  }
+  for (let i = 0; i < changed.length; i += 50) { // remember content hashes (2 params per row)
+    const c = changed.slice(i, i + 50);
+    await db.prepare("INSERT OR REPLACE INTO posthash (post, h) VALUES " + c.map(() => "(?, ?)").join(", "))
+      .bind(...c.flatMap(([p, h]) => [key(p), h])).run();
   }
   return added;
 }
@@ -181,20 +211,30 @@ async function check(env) {
     }
     throw e;
   }
-  await setMeta(db, "fails", 0);
+  if (await getMeta(db, "fails") !== "0") await setMeta(db, "fails", 0);
 
-  // Placement stats (also re-reads edited selection posts every run, so added rows are counted).
-  if (!(await db.prepare("SELECT COUNT(*) AS n FROM placed").first()).n) await backfill(env);
+  // Placement stats (edited selection posts are re-counted, so added rows are picked up).
+  if (!(await getMeta(db, "backfilled"))) { await backfill(env); await setMeta(db, "backfilled", 1); }
   const added = await tally(db, posts);
   const newlyPlaced = Object.values(added).reduce((a, b) => a + b, 0);
   let total = null;
   if (newlyPlaced || !(await getMeta(db, "stats_msg"))) total = await updateStats(env).catch((e) => { console.error(e.message); return null; });
 
-  const seeded = (await db.prepare("SELECT COUNT(*) AS n FROM seen").first()).n > 0;
+  const seeded = (await db.prepare("SELECT 1 FROM seen LIMIT 1").first()) != null;
+  const ids = posts.map(key);
+  const seenIds = new Set((await db.prepare(`SELECT id FROM seen WHERE id IN (${ids.map(() => "?").join(",")})`).bind(...ids).all()).results.map((r) => r.id));
   let sent = 0;
+
+  if (!seeded) { // first ever run: remember current posts without alerting
+    for (let i = 0; i < ids.length; i += 50)
+      await db.prepare("INSERT OR IGNORE INTO seen (id, at) VALUES " + ids.slice(i, i + 50).map(() => "(?, ?)").join(", "))
+        .bind(...ids.slice(i, i + 50).flatMap((id) => [id, Date.now()])).run();
+    return `${posts.length} fetched, 0 alerted (first run: saved existing posts)`;
+  }
 
   for (const p of [...posts].reverse()) { // oldest first
     const k = key(p);
+    if (seenIds.has(k)) continue;
     // Atomic claim: only one run can insert a given id, so each post alerts at most once.
     const res = await db.prepare("INSERT OR IGNORE INTO seen (id, at) VALUES (?, ?)").bind(k, Date.now()).run();
     if (res.meta.changes !== 1 || !seeded) continue;
@@ -213,7 +253,7 @@ async function check(env) {
       throw e;
     }
   }
-  return `${posts.length} fetched, ${sent} alerted${seeded ? "" : " (first run: saved existing posts)"}`;
+  return `${posts.length} fetched, ${sent} alerted`;
 }
 
 export default {

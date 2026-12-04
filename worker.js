@@ -114,7 +114,7 @@ const ELIG = {"17310":1,"17I17":1,"18005":1,"18410":1,"18423":1,"18I18":1,"19402
 const PROGRAM = { B: "B.Tech", M: "M.Tech", N: "M.Sc", D: "PhD" };
 // Old 9-character rolls (2017-2021 batches): YY + programme + 2-digit dept + 4 digits, e.g. 214010008 = 2021 PhD, dept 01.
 const OLD_PROGRAM = { 0: "B.Tech", U: "B.Tech", D: "Dual Degree", I: "Dual Degree", 3: "M.Tech", 4: "PhD" };
-const PROG_ORDER = ["B.Tech", "Dual Degree", "M.Tech", "M.Sc", "PhD", "Other"];
+const PROG_ORDER = ["B.Tech", "M.Tech", "M.Sc", "PhD", "Dual Degree", "Other"];
 const progOf = (u) => (u.length === 5 ? OLD_PROGRAM[u[2]] : PROGRAM[u[2]]) || "Other";
 function deptMap(env) { // returns unit -> { name (null if unknown), label shown in brackets }
   const codes = {}, ranges = [];

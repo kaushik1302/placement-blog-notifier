@@ -48,9 +48,9 @@ async function setup(db) {
     READY = true;
   }
   META = Object.fromEntries((await db.prepare("SELECT k, v FROM meta").all()).results.map((r) => [r.k, r.v]));
-  if (META.schema !== "2") { // v2 adds department code: rebuild counts once from the blog
+  if (META.schema !== "3") { // v3 stores the roll-number block (e.g. "25M158"): rebuild counts once from the blog
     await db.exec("DROP TABLE IF EXISTS placed;\nCREATE TABLE placed (h TEXT PRIMARY KEY, slot TEXT, post TEXT, at INTEGER, code TEXT);\nDELETE FROM posthash;");
-    await setMeta(db, "schema", "2");
+    await setMeta(db, "schema", "3");
     if (META.backfilled) { delete META.backfilled; await db.prepare("DELETE FROM meta WHERE k = 'backfilled'").run(); }
   }
 }
@@ -104,19 +104,31 @@ async function fetchPosts(env, from = 0, num = 30) {
 }
 
 // ---------- placement stats ----------
-// Department codes: roll YY + program letter + 2-digit dept code + serial (e.g. 23B0912 -> "B09").
-// Verified defaults; extend/override with the DEPTS text variable, e.g. "B21,B22=Mechanical; M11=Electrical".
+// Departments: roll YY + programme letter + 4 digits. B.Tech: first 2 digits = dept code (23B0912 -> "B09").
+// M.Tech/M.Sc numbers come in blocks that don't always line up with codes, so DEPTS also accepts
+// year-specific ranges, which win over codes: "25M1581-1588=Materials, Manufacturing & Modelling".
+// Ranges are matched to the nearest 10 (only the block, never the full roll number, is stored). "?" = unknown.
+// Verified defaults; extend/override with the DEPTS text variable.
 const DEFAULT_DEPTS = "B03=Chemical; B09,B10=CSE; B24,B25=MEMS; B27=Chemistry (BS); B30=Economics (BS); B42=Energy Science; M13=Energy Science; M15=IEOR";
-const ELIG = {"B00":70,"B03":84,"B04":42,"B06":83,"B07":66,"B09":88,"B10":69,"B12":72,"B13":10,"B15":37,"B18":41,"B21":77,"B22":83,"B24":87,"B25":35,"B27":25,"B30":28,"B33":12,"B36":32,"B39":67,"B42":75,"B45":22,"D00":2,"D01":3,"D05":5,"D06":2,"D08":3,"D09":2,"D10":4,"D12":1,"D14":1,"D16":2,"D20":4,"M00":45,"M01":28,"M02":21,"M03":35,"M04":33,"M05":42,"M06":31,"M07":38,"M08":41,"M09":15,"M10":31,"M11":73,"M12":34,"M13":19,"M14":13,"M15":33,"M16":32,"M17":21,"M18":55,"M19":6,"M20":25,"M21":32,"M22":55,"M25":6,"N00":60,"N01":58,"N02":66,"N03":16,"N04":10,"N05":10}; // eligible/registered students per code (from the participants list; legacy 9-digit IDs excluded)
+const ELIG = {"22B000":3,"22B001":1,"22B003":3,"22B004":1,"22B005":3,"22B007":1,"22B030":1,"22B032":1,"22B033":1,"22B041":1,"22B043":1,"22B060":1,"22B062":2,"22B063":1,"22B072":2,"22B074":1,"22B102":1,"22B103":1,"22B105":1,"22B121":2,"22B125":1,"22B150":1,"22B151":1,"22B180":1,"22B181":3,"22B182":1,"22B183":2,"22B185":1,"22B210":1,"22B211":1,"22B213":1,"22B217":1,"22B220":3,"22B222":2,"22B223":1,"22B240":1,"22B241":1,"22B242":2,"22B244":2,"22B246":1,"22B250":3,"22B252":1,"22B272":2,"22B301":1,"22B360":3,"22B361":3,"22B362":4,"22B363":1,"22B390":6,"22B391":8,"22B392":7,"22B393":6,"22B394":8,"22B395":6,"22B396":9,"22B397":9,"22B398":8,"22B420":8,"22B421":8,"22B422":8,"22B423":7,"22B424":7,"22B450":7,"22B451":8,"22B452":7,"22D012":2,"22D013":1,"22D051":2,"22D052":1,"22D053":2,"22D063":2,"22D088":1,"22D096":1,"22D097":1,"22D105":1,"22D106":3,"22D126":1,"22D144":1,"22D162":2,"22D201":4,"23B000":7,"23B001":8,"23B002":5,"23B003":6,"23B004":6,"23B005":10,"23B006":7,"23B007":7,"23B008":2,"23B030":8,"23B031":7,"23B032":5,"23B033":8,"23B034":9,"23B035":7,"23B036":10,"23B037":8,"23B038":9,"23B039":10,"23B040":7,"23B041":9,"23B042":8,"23B043":9,"23B044":7,"23B060":7,"23B061":6,"23B062":8,"23B063":8,"23B064":9,"23B065":9,"23B066":7,"23B067":8,"23B068":10,"23B069":7,"23B070":9,"23B071":6,"23B072":10,"23B073":10,"23B074":10,"23B075":9,"23B076":7,"23B077":2,"23B090":8,"23B091":10,"23B092":9,"23B093":9,"23B094":8,"23B095":7,"23B096":10,"23B097":10,"23B098":9,"23B099":8,"23B100":8,"23B101":7,"23B102":8,"23B103":6,"23B104":9,"23B105":6,"23B106":9,"23B107":9,"23B108":4,"23B120":6,"23B121":8,"23B122":9,"23B123":8,"23B124":6,"23B125":6,"23B126":9,"23B127":4,"23B128":5,"23B129":8,"23B130":6,"23B131":4,"23B150":8,"23B151":8,"23B152":7,"23B153":7,"23B154":5,"23B180":5,"23B181":6,"23B182":6,"23B183":4,"23B184":5,"23B185":5,"23B186":2,"23B210":8,"23B211":8,"23B212":7,"23B213":9,"23B214":7,"23B215":8,"23B216":5,"23B217":8,"23B218":7,"23B219":6,"23B220":10,"23B221":6,"23B222":8,"23B223":8,"23B224":7,"23B225":8,"23B226":9,"23B227":8,"23B228":6,"23B229":7,"23B240":8,"23B241":8,"23B242":8,"23B243":8,"23B244":9,"23B245":8,"23B246":5,"23B247":8,"23B248":9,"23B249":9,"23B250":8,"23B251":9,"23B252":10,"23B253":4,"23B270":9,"23B271":8,"23B272":5,"23B273":1,"23B300":7,"23B301":8,"23B302":8,"23B303":4,"23B330":5,"23B331":6,"23B332":1,"23B360":6,"23B361":5,"23B362":5,"23B363":5,"23B420":9,"23B421":7,"23B422":7,"23B423":8,"23B424":6,"23D000":1,"23D087":2,"23M116":1,"24D000":1,"24M013":1,"24M014":1,"24M020":1,"24M021":1,"24M079":2,"24M081":1,"24M082":2,"24M083":9,"24M084":10,"24M085":1,"24M107":2,"24M109":7,"24M111":6,"24M113":3,"24M114":8,"24M116":2,"24M117":9,"24M118":7,"24M120":1,"24M121":1,"24M122":5,"24M142":1,"24M152":3,"24M153":2,"24M171":3,"24M172":2,"24M201":2,"24M202":1,"24M210":4,"24M211":5,"24M212":6,"24M213":6,"24M215":7,"24M216":4,"24M257":2,"25M000":5,"25M001":10,"25M002":9,"25M003":9,"25M004":8,"25M005":4,"25M012":8,"25M013":8,"25M014":8,"25M015":2,"25M020":8,"25M021":9,"25M022":2,"25M030":7,"25M031":7,"25M032":8,"25M033":5,"25M038":2,"25M039":6,"25M040":5,"25M041":3,"25M042":6,"25M043":7,"25M044":5,"25M045":7,"25M054":6,"25M055":6,"25M056":9,"25M057":10,"25M058":4,"25M059":7,"25M060":10,"25M061":5,"25M062":8,"25M063":5,"25M064":3,"25M074":3,"25M075":5,"25M076":9,"25M077":6,"25M078":6,"25M079":7,"25M080":6,"25M081":3,"25M083":5,"25M084":4,"25M092":6,"25M093":4,"25M094":5,"25M102":8,"25M103":2,"25M106":6,"25M107":4,"25M108":1,"25M109":1,"25M110":5,"25M111":3,"25M113":2,"25M114":1,"25M115":7,"25M116":6,"25M117":1,"25M118":3,"25M119":9,"25M120":1,"25M121":1,"25M122":2,"25M123":3,"25M124":8,"25M125":6,"25M126":3,"25M127":3,"25M134":7,"25M135":7,"25M136":3,"25M137":2,"25M142":5,"25M143":4,"25M144":3,"25M150":3,"25M151":8,"25M152":3,"25M153":5,"25M154":2,"25M158":7,"25M162":3,"25M163":5,"25M164":7,"25M165":3,"25M166":3,"25M167":7,"25M168":3,"25M169":1,"25M170":10,"25M171":3,"25M172":1,"25M173":2,"25M182":8,"25M183":7,"25M184":8,"25M185":9,"25M186":8,"25M187":9,"25M188":6,"25M190":6,"25M200":7,"25M201":4,"25M202":5,"25M203":1,"25M206":5,"25M220":7,"25M221":2,"25M222":8,"25M223":6,"25M224":8,"25M225":2,"25M226":9,"25M227":3,"25M228":8,"25M229":2,"25M252":4,"25N000":8,"25N001":8,"25N002":1,"25N004":9,"25N005":6,"25N006":10,"25N007":7,"25N008":6,"25N009":5,"25N010":7,"25N011":5,"25N012":2,"25N013":6,"25N014":8,"25N015":8,"25N016":4,"25N017":7,"25N018":4,"25N019":7,"25N020":7,"25N021":9,"25N022":9,"25N023":5,"25N024":3,"25N025":7,"25N026":6,"25N027":8,"25N028":6,"25N029":6,"25N030":5,"25N031":7,"25N032":3,"25N033":1,"25N045":5,"25N046":5,"25N052":7,"25N053":3}; // registered students per block (yy + letter + first 3 digits), from the participants list; legacy 9-digit IDs excluded
 const PROGRAM = { B: "B.Tech", M: "M.Tech", N: "M.Sc", D: "PhD" };
 const PROG_ORDER = ["B.Tech", "M.Tech", "M.Sc", "PhD", "Other"];
-function deptMap(env) {
-  const map = {};
+function deptMap(env) { // returns unit -> { name (null if unknown), label shown in brackets }
+  const codes = {}, ranges = [];
   for (const part of `${DEFAULT_DEPTS};${env.DEPTS || ""}`.split(";")) {
-    const [codes, name] = part.split("=").map((x) => (x || "").trim());
-    if (codes && name) for (const c of codes.split(",")) map[c.trim().toUpperCase()] = name;
+    const [keys, name] = part.split("=").map((x) => (x || "").trim());
+    if (!keys || !name) continue;
+    for (const k0 of keys.split(",")) {
+      const k = k0.trim().toUpperCase(), m = k.match(/^(\d{2}[A-Z])(\d{4})\s*-\s*(?:\d{2}[A-Z])?(\d{4})$/);
+      if (m) ranges.push({ yl: m[1], lo: Math.floor(+m[2] / 10), hi: Math.floor(+m[3] / 10), name: name === "?" ? null : name, label: `${m[1]}${m[2]}–${m[3]}` });
+      else codes[k] = name === "?" ? null : name;
+    }
   }
-  return map;
+  return (u) => {
+    for (let i = ranges.length - 1; i >= 0; i--) { const r = ranges[i]; if (u.slice(0, 3) === r.yl && +u.slice(3) >= r.lo && +u.slice(3) <= r.hi) return r; }
+    const c = u.slice(2, 5);
+    return { name: codes[c] ?? null, label: c };
+  };
 }
 const ROLL = /\b\d{2}[A-Z]\d{4}\b/gi;
 const isSelection = (p) => /selection/i.test(p.title || "");
@@ -162,7 +174,7 @@ async function tally(db, posts) {
     let n = 0;
     for (let i = 0; i < rolls.length; i += 20) {
       const chunk = rolls.slice(i, i + 20), args = [];
-      for (const r of chunk) args.push(await rollHash(db, r), slot, k, now, r.slice(2, 5)); // code = program letter + dept digits, e.g. "B09"
+      for (const r of chunk) args.push(await rollHash(db, r), slot, k, now, r.slice(0, 6)); // block = year + letter + first 3 digits, e.g. "25M158"
       const sql = "INSERT OR IGNORE INTO placed (h, slot, post, at, code) VALUES " + chunk.map(() => "(?, ?, ?, ?, ?)").join(", ");
       n += (await db.prepare(sql).bind(...args).run()).meta.changes || 0;
     }
@@ -195,18 +207,21 @@ async function statsText(env) {
   const placedBy = {};
   for (const r of codeRows) placedBy[(r.code || "").toUpperCase()] = r.n;
   const prog = {};
-  for (const c of new Set([...Object.keys(ELIG), ...Object.keys(placedBy)])) {
-    const p = PROGRAM[c[0]] || "Other";
-    const name = map[c] || (c ? `${c} (unmapped)` : "Unknown");
-    const e = ((prog[p] ||= { pl: 0, el: 0, d: {} }));
-    const d = (e.d[name] ||= { pl: 0, el: 0, c, codes: [], mapped: !!map[c] }); if (c < d.c) d.c = c; d.codes.push(c);
-    d.pl += placedBy[c] || 0; d.el += ELIG[c] || 0;
-    e.pl += placedBy[c] || 0; e.el += ELIG[c] || 0;
+  for (const u of new Set([...Object.keys(ELIG), ...Object.keys(placedBy)])) {
+    if (!/^\d{2}[A-Z]\d{3}$/.test(u)) continue;
+    const p = PROGRAM[u[2]] || "Other", r = map(u);
+    const name = r.name || `${r.label} (unmapped)`, sk = u.slice(2);
+    const e = (prog[p] ||= { pl: 0, el: 0, d: {} });
+    const d = (e.d[name] ||= { pl: 0, el: 0, c: sk, labels: new Set(), mapped: !!r.name });
+    if (sk < d.c) d.c = sk; d.labels.add(r.label);
+    d.pl += placedBy[u] || 0; d.el += ELIG[u] || 0;
+    e.pl += placedBy[u] || 0; e.el += ELIG[u] || 0;
   }
+  const lk = (l) => (/^\d/.test(l) ? l.slice(2) : l); // "25M1581–1588" sorts as "M1581…", "M04" as is
   const pct = (a, b) => (b ? ` (${(100 * a / b).toFixed(1)}%)` : "");
   const deptLines = Object.keys(prog).sort((a, b) => PROG_ORDER.indexOf(a) - PROG_ORDER.indexOf(b)).map((p) => {
     const e = prog[p];
-    const items = Object.entries(e.d).sort((a, b) => a[1].c.localeCompare(b[1].c)).map(([n, d]) => `• ${esc(d.mapped ? `${n} (${d.codes.sort().join(", ")})` : n)}: <b>${d.pl}/${d.el}</b>${pct(d.pl, d.el)}`);
+    const items = Object.entries(e.d).sort((a, b) => a[1].c.localeCompare(b[1].c)).map(([n, d]) => `• ${esc(d.mapped ? `${n} (${[...d.labels].sort((x, y) => lk(x).localeCompare(lk(y))).join(", ")})` : n)}: <b>${d.pl}/${d.el}</b>${pct(d.pl, d.el)}`);
     return `<b>${p}: ${e.pl}/${e.el}</b>${pct(e.pl, e.el)}\n${items.join("\n")}`;
   });
   const allEl = Object.values(prog).reduce((a, e) => a + e.el, 0);

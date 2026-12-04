@@ -108,7 +108,8 @@ async function fetchPosts(env, from = 0, num = 30) {
 // Verified defaults; extend/override with the DEPTS text variable, e.g. "B21,B22=Mechanical; M11=Electrical".
 const DEFAULT_DEPTS = "B03=Chemical; B09,B10=CSE; B24,B25=MEMS; B27=Chemistry (BS); B30=Economics (BS); B42=Energy Science; M13=Energy Science; M15=IEOR";
 const ELIG = {"B00":70,"B03":84,"B04":42,"B06":83,"B07":66,"B09":88,"B10":69,"B12":72,"B13":10,"B15":37,"B18":41,"B21":77,"B22":83,"B24":87,"B25":35,"B27":25,"B30":28,"B33":12,"B36":32,"B39":67,"B42":75,"B45":22,"D00":2,"D01":3,"D05":5,"D06":2,"D08":3,"D09":2,"D10":4,"D12":1,"D14":1,"D16":2,"D20":4,"M00":45,"M01":28,"M02":21,"M03":35,"M04":33,"M05":42,"M06":31,"M07":38,"M08":41,"M09":15,"M10":31,"M11":73,"M12":34,"M13":19,"M14":13,"M15":33,"M16":32,"M17":21,"M18":55,"M19":6,"M20":25,"M21":32,"M22":55,"M25":6,"N00":60,"N01":58,"N02":66,"N03":16,"N04":10,"N05":10}; // eligible/registered students per code (from the participants list; legacy 9-digit IDs excluded)
-const PROGRAM = { B: "UG", M: "M.Tech", N: "M.Sc", D: "PhD" };
+const PROGRAM = { B: "B.Tech", M: "M.Tech", N: "M.Sc", D: "PhD" };
+const PROG_ORDER = ["B.Tech", "M.Tech", "M.Sc", "PhD", "Other"];
 function deptMap(env) {
   const map = {};
   for (const part of `${DEFAULT_DEPTS};${env.DEPTS || ""}`.split(";")) {
@@ -203,7 +204,7 @@ async function statsText(env) {
     e.pl += placedBy[c] || 0; e.el += ELIG[c] || 0;
   }
   const pct = (a, b) => (b ? ` (${(100 * a / b).toFixed(1)}%)` : "");
-  const deptLines = Object.keys(prog).sort().map((p) => {
+  const deptLines = Object.keys(prog).sort((a, b) => PROG_ORDER.indexOf(a) - PROG_ORDER.indexOf(b)).map((p) => {
     const e = prog[p];
     const items = Object.entries(e.d).sort((a, b) => a[1].c.localeCompare(b[1].c)).map(([n, d]) => `• ${esc(n)}: <b>${d.pl}/${d.el}</b>${pct(d.pl, d.el)}`);
     return `<b>${p}: ${e.pl}/${e.el}</b>${pct(e.pl, e.el)}\n${items.join("\n")}`;

@@ -107,6 +107,7 @@ async function fetchPosts(env, from = 0, num = 30) {
 // Department codes: roll YY + program letter + 2-digit dept code + serial (e.g. 23B0912 -> "B09").
 // Verified defaults; extend/override with the DEPTS text variable, e.g. "B21,B22=Mechanical; M11=Electrical".
 const DEFAULT_DEPTS = "B03=Chemical; B09,B10=CSE; B24,B25=MEMS; B27=Chemistry (BS); B30=Economics (BS); B42=Energy Science; M13=Energy Science; M15=IEOR";
+const ELIG = {"B00":70,"B03":84,"B04":42,"B06":83,"B07":66,"B09":88,"B10":69,"B12":72,"B13":10,"B15":37,"B18":41,"B21":77,"B22":83,"B24":87,"B25":35,"B27":25,"B30":28,"B33":12,"B36":32,"B39":67,"B42":75,"B45":22,"D00":2,"D01":3,"D05":5,"D06":2,"D08":3,"D09":2,"D10":4,"D12":1,"D14":1,"D16":2,"D20":4,"M00":45,"M01":28,"M02":21,"M03":35,"M04":33,"M05":42,"M06":31,"M07":38,"M08":41,"M09":15,"M10":31,"M11":73,"M12":34,"M13":19,"M14":13,"M15":33,"M16":32,"M17":21,"M18":55,"M19":6,"M20":25,"M21":32,"M22":55,"M25":6,"N00":60,"N01":58,"N02":66,"N03":16,"N04":10,"N05":10}; // eligible/registered students per code (from the participants list; legacy 9-digit IDs excluded)
 const PROGRAM = { B: "UG", M: "M.Tech", N: "M.Sc", D: "PhD" };
 function deptMap(env) {
   const map = {};
@@ -187,20 +188,30 @@ async function statsText(env) {
   const order = Object.keys(days).sort((a, b) => (parseFloat(a.slice(4)) || 99) - (parseFloat(b.slice(4)) || 99));
   const time = new Date().toLocaleString("en-IN", { timeZone: "Asia/Kolkata", day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" });
   const lines = order.map((d) => `${d}: <b>${days[d].n}</b>${days[d].slots.length ? ` (${days[d].slots.sort().join(" · ")})` : ""}`);
-  // Department-wise: group by program, then department name (unmapped codes shown as-is).
+  // Department-wise: placed / eligible per department, per programme and overall.
   const map = deptMap(env);
   const codeRows = (await db.prepare("SELECT code, COUNT(*) AS n FROM placed GROUP BY code").all()).results;
+  const placedBy = {};
+  for (const r of codeRows) placedBy[(r.code || "").toUpperCase()] = r.n;
   const prog = {};
-  for (const r of codeRows) {
-    const c = (r.code || "").toUpperCase(), p = PROGRAM[c[0]] || "Other";
+  for (const c of new Set([...Object.keys(ELIG), ...Object.keys(placedBy)])) {
+    const p = PROGRAM[c[0]] || "Other";
     const name = map[c] || (c ? `${c} (unmapped)` : "Unknown");
-    ((prog[p] ||= {})[name] = (prog[p][name] || 0) + r.n);
+    const e = ((prog[p] ||= { pl: 0, el: 0, d: {} }));
+    const d = (e.d[name] ||= { pl: 0, el: 0 });
+    d.pl += placedBy[c] || 0; d.el += ELIG[c] || 0;
+    e.pl += placedBy[c] || 0; e.el += ELIG[c] || 0;
   }
+  const pct = (a, b) => (b ? ` (${(100 * a / b).toFixed(1)}%)` : "");
   const deptLines = Object.keys(prog).sort().map((p) => {
-    const items = Object.entries(prog[p]).sort((a, b) => b[1] - a[1]).map(([d, n]) => `• ${esc(d)}: <b>${n}</b>`);
-    return `<b>${p}</b> (${Object.values(prog[p]).reduce((a, b) => a + b, 0)})\n${items.join("\n")}`;
+    const e = prog[p];
+    const items = Object.entries(e.d).sort((a, b) => b[1].pl - a[1].pl || b[1].el - a[1].el).map(([n, d]) => `• ${esc(n)}: <b>${d.pl}/${d.el}</b>${pct(d.pl, d.el)}`);
+    return `<b>${p}: ${e.pl}/${e.el}</b>${pct(e.pl, e.el)}\n${items.join("\n")}`;
   });
-  return { total, text: `📊 <b>Students placed: ${total}</b>\n\n${lines.join("\n")}\n\n🏛 <b>By department</b>\n\n${deptLines.join("\n\n")}\n\n<i>Unique roll numbers from "Selections" posts · updated ${time}</i>` };
+  const allEl = Object.values(prog).reduce((a, e) => a + e.el, 0);
+  const allPl = Object.values(prog).reduce((a, e) => a + e.pl, 0);
+  const overall = `<b>Overall: ${allPl}/${allEl}</b>${pct(allPl, allEl)}`;
+  return { total, text: `📊 <b>Students placed: ${total}</b>\n${overall}\n\n${lines.join("\n")}\n\n🏛 <b>By department</b>\n\n${deptLines.join("\n\n")}\n\n<i>Placed / registered · unique rolls from "Selections" posts · updated ${time}</i>` };
 }
 
 async function tgCall(env, method, body) {

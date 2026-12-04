@@ -199,14 +199,14 @@ async function statsText(env) {
     const p = PROGRAM[c[0]] || "Other";
     const name = map[c] || (c ? `${c} (unmapped)` : "Unknown");
     const e = ((prog[p] ||= { pl: 0, el: 0, d: {} }));
-    const d = (e.d[name] ||= { pl: 0, el: 0, c }); if (c < d.c) d.c = c;
+    const d = (e.d[name] ||= { pl: 0, el: 0, c, codes: [], mapped: !!map[c] }); if (c < d.c) d.c = c; d.codes.push(c);
     d.pl += placedBy[c] || 0; d.el += ELIG[c] || 0;
     e.pl += placedBy[c] || 0; e.el += ELIG[c] || 0;
   }
   const pct = (a, b) => (b ? ` (${(100 * a / b).toFixed(1)}%)` : "");
   const deptLines = Object.keys(prog).sort((a, b) => PROG_ORDER.indexOf(a) - PROG_ORDER.indexOf(b)).map((p) => {
     const e = prog[p];
-    const items = Object.entries(e.d).sort((a, b) => a[1].c.localeCompare(b[1].c)).map(([n, d]) => `• ${esc(n)}: <b>${d.pl}/${d.el}</b>${pct(d.pl, d.el)}`);
+    const items = Object.entries(e.d).sort((a, b) => a[1].c.localeCompare(b[1].c)).map(([n, d]) => `• ${esc(d.mapped ? `${n} (${d.codes.sort().join(", ")})` : n)}: <b>${d.pl}/${d.el}</b>${pct(d.pl, d.el)}`);
     return `<b>${p}: ${e.pl}/${e.el}</b>${pct(e.pl, e.el)}\n${items.join("\n")}`;
   });
   const allEl = Object.values(prog).reduce((a, e) => a + e.el, 0);

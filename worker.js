@@ -197,10 +197,10 @@ async function statsText(env) {
     ((prog[p] ||= {})[name] = (prog[p][name] || 0) + r.n);
   }
   const deptLines = Object.keys(prog).sort().map((p) => {
-    const items = Object.entries(prog[p]).sort((a, b) => b[1] - a[1]).map(([d, n]) => `${d} ${n}`);
-    return `<b>${p}</b> (${Object.values(prog[p]).reduce((a, b) => a + b, 0)}): ${items.join(" · ")}`;
+    const items = Object.entries(prog[p]).sort((a, b) => b[1] - a[1]).map(([d, n]) => `• ${esc(d)}: <b>${n}</b>`);
+    return `<b>${p}</b> (${Object.values(prog[p]).reduce((a, b) => a + b, 0)})\n${items.join("\n")}`;
   });
-  return { total, text: `📊 <b>Students placed: ${total}</b>\n\n${lines.join("\n")}\n\n🏛 <b>By department</b>\n${deptLines.join("\n")}\n\n<i>Unique roll numbers from "Selections" posts · updated ${time}</i>` };
+  return { total, text: `📊 <b>Students placed: ${total}</b>\n\n${lines.join("\n")}\n\n🏛 <b>By department</b>\n\n${deptLines.join("\n\n")}\n\n<i>Unique roll numbers from "Selections" posts · updated ${time}</i>` };
 }
 
 async function tgCall(env, method, body) {

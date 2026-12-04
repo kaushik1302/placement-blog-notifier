@@ -44,13 +44,14 @@ async function setup(db) {
       "CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT);",
       "CREATE TABLE IF NOT EXISTS placed (h TEXT PRIMARY KEY, slot TEXT, post TEXT, at INTEGER, code TEXT);",
       "CREATE TABLE IF NOT EXISTS posthash (post TEXT PRIMARY KEY, h TEXT);",
+      "CREATE TABLE IF NOT EXISTS excluded (h TEXT PRIMARY KEY, at INTEGER);", // rolls a correction post says to disregard
     ].join("\n"));
     READY = true;
   }
   META = Object.fromEntries((await db.prepare("SELECT k, v FROM meta").all()).results.map((r) => [r.k, r.v]));
-  if (META.schema !== "4") { // v4 also counts old 9-character roll numbers: rebuild counts once from the blog
-    await db.exec("DROP TABLE IF EXISTS placed;\nCREATE TABLE placed (h TEXT PRIMARY KEY, slot TEXT, post TEXT, at INTEGER, code TEXT);\nDELETE FROM posthash;");
-    await setMeta(db, "schema", "4");
+  if (META.schema !== "5") { // v5 applies correction posts ("should not be considered as selected"): rebuild counts once
+    await db.exec("DROP TABLE IF EXISTS placed;\nCREATE TABLE placed (h TEXT PRIMARY KEY, slot TEXT, post TEXT, at INTEGER, code TEXT);\nDELETE FROM posthash;\nDELETE FROM excluded;");
+    await setMeta(db, "schema", "5");
     if (META.backfilled) { delete META.backfilled; await db.prepare("DELETE FROM meta WHERE k = 'backfilled'").run(); }
   }
 }
@@ -133,6 +134,7 @@ function deptMap(env) { // returns unit -> { name (null if unknown), label shown
     return { name: codes[c] ?? null, label: c };
   };
 }
+const NEG = /\bnot\s+(?:be\s+)?considered|disregard|withdrawn|revoked|cancell?ed|removed\s+from/i;
 const ROLL = /\b(?:\d{2}[A-Z]\d{4}|\d{2}[0-9DIU]\d{6})\b/gi; // new (23B1021) and old (214010008, 21D070019) formats
 const isSelection = (p) => /selection/i.test(p.title || "");
 const slotOf = (p) => ((p.title || "").match(/Day\s*(\d+(?:\.\d+)?)/i) || [])[1] || "other";
@@ -167,6 +169,8 @@ async function tally(db, posts) {
   }
   const changed = [];
   for (const p of sel) { const h = await sha(p.content || ""); if (known[key(p)] !== h) changed.push([p, h]); }
+  if (!changed.length) return added;
+  const EXCL = new Map((await db.prepare("SELECT h, at FROM excluded").all()).results.map((x) => [x.h, x.at])); // small table, read once
   for (const [p] of changed) {
     const rolls = [...new Set(((p.content || "").match(ROLL) || []).map((r) => r.toUpperCase()))]
       .filter((r) => r.length === 7 || (+r.slice(0, 2) >= 15 && +r.slice(0, 2) <= 23)); // old 9-char rolls: 2015-2023 batches only
@@ -174,14 +178,26 @@ async function tally(db, posts) {
     const rows = ((p.content || "").match(/<tr[^>]*>[\s\S]*?<\/tr>/gi) || []).filter((r) => /<td/i.test(r)).length;
     if (rows > rolls.length || !rolls.length) WARN[key(p)] = `⚠️ Read ${rolls.length} roll number(s) but the post has ${rows || "no"} table row(s) — check this post manually; the count may be low.`;
     if (!rolls.length) continue;
-    const slot = slotOf(p), k = key(p), now = Date.now();
+    const slot = slotOf(p), k = key(p), now = Date.now(), pub = Date.parse(p.published) || now;
+    // Corrections: a roll number in a sentence like "X (23B2723) should not be considered as selected" is removed, not added.
+    const neg = new Set();
+    for (const sent of (p.content || "").replace(/<[^>]+>/g, " ").replace(/&[a-z]+;/gi, " ").split(/(?<=[.!?])\s+|\n/))
+      if (NEG.test(sent)) for (const r of sent.match(ROLL) || []) neg.add(r.toUpperCase());
     let n = 0;
-    for (let i = 0; i < rolls.length; i += 20) {
-      const chunk = rolls.slice(i, i + 20), args = [];
-      for (const r of chunk) args.push(await rollHash(db, r), slot, k, now, r.length === 9 ? r.slice(0, 5) : r.slice(0, 6)); // block: "25M158" (year + letter + 3 digits), old rolls "21401" (year + programme + dept)
-      const sql = "INSERT OR IGNORE INTO placed (h, slot, post, at, code) VALUES " + chunk.map(() => "(?, ?, ?, ?, ?)").join(", ");
-      n += (await db.prepare(sql).bind(...args).run()).meta.changes || 0;
+    if (neg.size) {
+      const hs = []; for (const r of neg) hs.push(await rollHash(db, r));
+      await db.prepare("INSERT OR REPLACE INTO excluded (h, at) VALUES " + hs.map(() => "(?, ?)").join(", ")).bind(...hs.flatMap((h) => [h, pub])).run();
+      for (const h of hs) EXCL.set(h, pub);
+      n -= (await db.prepare(`DELETE FROM placed WHERE h IN (${hs.map(() => "?").join(",")})`).bind(...hs).run()).meta.changes || 0;
     }
+    const pos = rolls.filter((r) => !neg.has(r)), rows2 = [];
+    for (const r of pos) {
+      const h = await rollHash(db, r);
+      if (!(EXCL.get(h) > pub)) rows2.push([h, r.length === 9 ? r.slice(0, 5) : r.slice(0, 6)]); // skip rolls a later correction disregarded
+    }
+    // One query per post: rows go in as a JSON array (block: "25M158" = year + letter + 3 digits; old rolls "21401" = year + programme + dept).
+    if (rows2.length) n += (await db.prepare("INSERT OR IGNORE INTO placed (h, slot, post, at, code) SELECT json_extract(value, '$[0]'), ?, ?, ?, json_extract(value, '$[1]') FROM json_each(?)")
+      .bind(slot, k, now, JSON.stringify(rows2)).run()).meta.changes || 0;
     added[k] = n;
   }
   for (let i = 0; i < changed.length; i += 50) { // remember content hashes (2 params per row)
@@ -299,7 +315,7 @@ async function check(env) {
   let rebuilt = false;
   if (!(await getMeta(db, "backfilled"))) { await backfill(env); await setMeta(db, "backfilled", 1); rebuilt = true; }
   const added = await tally(db, posts);
-  const newlyPlaced = Object.values(added).reduce((a, b) => a + b, 0);
+  const newlyPlaced = Object.values(added).some((v) => v !== 0);
   let total = null;
   if (newlyPlaced || rebuilt || !(await getMeta(db, "stats_msg"))) total = await updateStats(env).catch((e) => { console.error(e.message); return null; });
 
@@ -325,7 +341,7 @@ async function check(env) {
     const hits = watchHits(env, p);
     const title = plain(p.title, 250) || "New placement blog post";
     let body = plain(p.content);
-    if (added[k]) body = `+${added[k]} placed${total != null ? ` · total ${total}` : ""}\n\n${body}`;
+    if (added[k]) body = `${added[k] > 0 ? `+${added[k]}` : `−${-added[k]}`} placed${added[k] < 0 ? " (correction)" : ""}${total != null ? ` · total ${total}` : ""}\n\n${body}`;
     if (WARN[k]) body = `${WARN[k]}\n\n${body}`;
     try {
       await send(env, hits.length ? `MATCH (${hits.join(", ")}): ${title}` : title,

@@ -192,9 +192,14 @@ async function tally(db, posts) {
   return added;
 }
 
-async function statsText(env) {
+// mode 2 = everyone; mode 1 = B.Tech/M.Tech/M.Sc only (no PhD, no old 9-character IDs).
+const keepUnit = (u, mode) => mode === 2 || (u.length === 6 && !["PhD", "Other"].includes(progOf(u)));
+async function statsText(env, mode = 2) {
   const db = env.DB;
-  const rows = (await db.prepare("SELECT slot, COUNT(*) AS n FROM placed GROUP BY slot").all()).results;
+  const all = (await db.prepare("SELECT slot, code, COUNT(*) AS n FROM placed GROUP BY slot, code").all()).results;
+  const bySlot = {};
+  for (const r of all) if (keepUnit((r.code || "").toUpperCase(), mode)) bySlot[r.slot] = (bySlot[r.slot] || 0) + r.n;
+  const rows = Object.entries(bySlot).map(([slot, n]) => ({ slot, n }));
   const total = rows.reduce((n, r) => n + r.n, 0);
   const days = {};
   for (const r of rows) {
@@ -213,6 +218,7 @@ async function statsText(env) {
   const prog = {};
   for (const u of new Set([...Object.keys(ELIG), ...Object.keys(placedBy)])) {
     if (!/^\d{2}[A-Z]\d{3}$/.test(u) && !/^\d{2}[0-9DIU]\d{2}$/.test(u)) continue;
+    if (!keepUnit(u, mode)) continue;
     const p = progOf(u), r = map(u);
     const name = r.name || `${r.label} (unmapped)`, sk = u.slice(2);
     const e = (prog[p] ||= { pl: 0, el: 0, d: {} });
@@ -231,7 +237,9 @@ async function statsText(env) {
   const allEl = Object.values(prog).reduce((a, e) => a + e.el, 0);
   const allPl = Object.values(prog).reduce((a, e) => a + e.pl, 0);
   const overall = `<b>Overall: ${allPl}/${allEl}</b>${pct(allPl, allEl)}`;
-  return { total, text: `📊 <b>Students placed: ${total}</b>\n${overall}\n\n${lines.join("\n")}\n\n🏛 <b>By department</b>\n\n${deptLines.join("\n\n")}\n\n<i>Placed / registered · unique rolls from "Selections" posts · updated ${time}</i>` };
+  const head = mode === 1 ? "📊 <b>Status 1</b> · B.Tech, M.Tech, M.Sc (excl. PhD &amp; old IDs)" : "📊 <b>Status 2</b> · all students";
+  const hint = mode === 1 ? "Send <b>status 2</b> for everyone incl. PhD &amp; old IDs." : "Send <b>status 1</b> for B.Tech, M.Tech, M.Sc only.";
+  return { total, text: `${head}\n<b>Students placed: ${total}</b>\n${overall}\n\n${lines.join("\n")}\n\n🏛 <b>By department</b>\n\n${deptLines.join("\n\n")}\n\n<i>Placed / registered · unique rolls from "Selections" posts · updated ${time}</i>\n${hint}` };
 }
 
 async function tgCall(env, method, body) {
@@ -345,10 +353,10 @@ async function onTelegram(req, env) {
   if (!m?.text || String(m.chat?.id) !== String(await getMeta(db, "chat_id"))) return new Response("ok"); // only your chat
   const chat_id = m.chat.id;
   if (STATUS_RE.test(m.text.trim())) {
-    const { text } = await statsText(env);
+    const { text } = await statsText(env, /\b2\b/.test(m.text) ? 2 : 1); // "status" / "status 1" -> 1, "status 2" -> 2
     await tgCall(env, "sendMessage", { chat_id, text, parse_mode: "HTML" });
   } else {
-    await tgCall(env, "sendMessage", { chat_id, text: "Send <b>status</b> for the current placement count.", parse_mode: "HTML" });
+    await tgCall(env, "sendMessage", { chat_id, text: "Send <b>status 1</b> (B.Tech, M.Tech, M.Sc) or <b>status 2</b> (everyone) for the current placement count.", parse_mode: "HTML" });
   }
   return new Response("ok");
 }

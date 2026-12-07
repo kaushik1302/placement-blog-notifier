@@ -253,6 +253,7 @@ async function statsText(env, mode = 2) {
   const allEl = Object.values(prog).reduce((a, e) => a + e.el, 0);
   const allPl = Object.values(prog).reduce((a, e) => a + e.pl, 0);
   const ppo = Math.max(0, parseInt(env.PPO, 10) || 0); // pre-placement offers (text variable PPO), counted on top of the blog selections
+  if (ppo) lines.unshift(`PPOs: <b>${ppo}</b>`); // shown above the day-wise list
   const overall = `<b>Overall: ${allPl + ppo}/${allEl + ppo}</b>${pct(allPl + ppo, allEl + ppo)}`;
   const head = mode === 1 ? "📊 <b>Status 1</b> · B.Tech, M.Tech, M.Sc (excl. PhD &amp; old IDs)" : "📊 <b>Status 2</b> · all students";
   const hint = mode === 1 ? "Send <b>status 2</b> for everyone incl. PhD &amp; old IDs." : "Send <b>status 1</b> for B.Tech, M.Tech, M.Sc only.";

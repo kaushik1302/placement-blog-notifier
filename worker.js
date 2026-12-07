@@ -49,9 +49,9 @@ async function setup(db) {
     READY = true;
   }
   META = Object.fromEntries((await db.prepare("SELECT k, v FROM meta").all()).results.map((r) => [r.k, r.v]));
-  if (META.schema !== "6") { // v6 also moves students named in "Correction | Day N ..." posts to that day: rebuild counts once
+  if (META.schema !== "7") { // v6 also moves students named in "Correction | Day N ..." posts to that day: rebuild counts once
     await db.exec("DROP TABLE IF EXISTS placed;\nCREATE TABLE placed (h TEXT PRIMARY KEY, slot TEXT, post TEXT, at INTEGER, code TEXT);\nDELETE FROM posthash;\nDELETE FROM excluded;");
-    await setMeta(db, "schema", "6");
+    await setMeta(db, "schema", "7");
     if (META.backfilled) { delete META.backfilled; await db.prepare("DELETE FROM meta WHERE k = 'backfilled'").run(); }
   }
 }
@@ -287,7 +287,7 @@ async function updateStats(env) {
 // First run: count the whole season so far (up to 400 posts back), without alerts.
 async function backfill(env) {
   const all = [];
-  for (let from = 0; from < 400; from += 100) {
+  for (let from = 0; from < 1500; from += 100) { // whole season: the blog had 800+ posts by Day 6
     const page = await fetchPosts(env, from, 100);
     all.push(...page);
     if (page.length < 100) break;

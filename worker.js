@@ -49,9 +49,9 @@ async function setup(db) {
     READY = true;
   }
   META = Object.fromEntries((await db.prepare("SELECT k, v FROM meta").all()).results.map((r) => [r.k, r.v]));
-  if (META.schema !== "5") { // v5 applies correction posts ("should not be considered as selected"): rebuild counts once
+  if (META.schema !== "6") { // v6 also moves students named in "Correction | Day N ..." posts to that day: rebuild counts once
     await db.exec("DROP TABLE IF EXISTS placed;\nCREATE TABLE placed (h TEXT PRIMARY KEY, slot TEXT, post TEXT, at INTEGER, code TEXT);\nDELETE FROM posthash;\nDELETE FROM excluded;");
-    await setMeta(db, "schema", "5");
+    await setMeta(db, "schema", "6");
     if (META.backfilled) { delete META.backfilled; await db.prepare("DELETE FROM meta WHERE k = 'backfilled'").run(); }
   }
 }
@@ -198,6 +198,9 @@ async function tally(db, posts) {
     // One query per post: rows go in as a JSON array (block: "25M158" = year + letter + 3 digits; old rolls "21401" = year + programme + dept).
     if (rows2.length) n += (await db.prepare("INSERT OR IGNORE INTO placed (h, slot, post, at, code) SELECT json_extract(value, '$[0]'), ?, ?, ?, json_extract(value, '$[1]') FROM json_each(?)")
       .bind(slot, k, now, JSON.stringify(rows2)).run()).meta.changes || 0;
+    // "Correction | Day 6 Interim Selections": students listed here belong to this day, even if an earlier post put them elsewhere.
+    if (rows2.length && /correct/i.test(p.title || "") && slot !== "other")
+      await db.prepare("UPDATE placed SET slot = ? WHERE h IN (SELECT json_extract(value, '$[0]') FROM json_each(?))").bind(slot, JSON.stringify(rows2)).run();
     added[k] = n;
   }
   for (let i = 0; i < changed.length; i += 50) { // remember content hashes (2 params per row)
